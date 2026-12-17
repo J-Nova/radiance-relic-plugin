@@ -23,8 +23,12 @@
 {%- macro xml_tag_ok(k) -%}
     {%- set s = k[:-1] if k.endswith('\n') else k -%}
     {%- set t = namespace(ok=(s | length > 0) and s[0] in 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_') -%}
-    {%- for ch in s[1:] -%}
-        {%- if not (ch.isalnum() or ch in '_.-') -%}
+    {#- Engine-compat (radiance's llama-derived jinja runtime): strings are not iterable in for
+        loops ("Expected iterable or object type in for loop: got String"), so index via range()
+        (s[i] integer indexing is supported); and there is no isalnum method, so the rest-class
+        is spelled out. ASCII-only, matching the first-char check above. -#}
+    {%- for i in range(1, s | length) -%}
+        {%- if not (s[i] in 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789' or s[i] in '_.-') -%}
             {%- set t.ok = false -%}
         {%- endif -%}
     {%- endfor -%}

@@ -271,7 +271,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         const rad_kvgroup grp = lay.sliding ? m.kv_win : m.kv_full;
         RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, grp));
 
-        const LayerFold f = layer_fold(g, l, g.n_layer, nullptr, 0, m.embed_ar != 0);
+        /* embed_ar stays standalone (step() issues it, as gptoss does): the bf16 plain-norm
+         * path (NormQuant::declare, rad_linear.h) rejects a fused collective with no residual
+         * to fold, so layer 0 must not absorb it -- on TP2 that is a silent RAD_E_INVAL out of
+         * rad_block_attn_q.h. Likewise the fused ar_rmsnorm is only taken when the backend
+         * declares it (gptoss's ar_fold_ok). */
+        LayerFold f = layer_fold(g, l, g.n_layer, nullptr, 0, false);
+        if (g.world == 2 && !rad_op_declared(b, "ar_rmsnorm")) {
+            f.mix_ar_in = f.mlp_ar_in = kArNone;
+            f.mix_ar_out = f.mlp_ar_out = false;
+        }
         /* The per-class Geom carries this layer's rotation base. THIS is the dual-base mechanism. */
         RAD_ARCH_TRY(lay.attn.declare(b, nm, lay.sliding ? gs : gf, (int)l, grp, g.head_dim, aw,
                                       as, f.mix_fold, false, f.mix_ar_in, f.mix_ar_out));
