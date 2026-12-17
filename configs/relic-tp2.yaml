@@ -1,0 +1,32 @@
+# Relic-Y2K-20B-Chat on two cards. Every key is documented in radiance/docs/GUIDE.md:128-137.
+#
+# Weights are 37.92 GiB, so 18.96 GiB per TP2 rank of a 31.86 GiB card, leaving ~12.9 GiB per card
+# for the KV pool. That is why max-num-seqs is 4 and not the default 32: GUIDE.md's own note on
+# `max-num-seqs` says to reduce it to 4-8 on large HYBRID models, and this is one.
+#
+# The KV pool is cheap here because the plugin declares two KV groups: only the 10 full-attention
+# layers grow per token, while the 40 sliding layers are RAD_KV_WINDOW groups that recycle below
+# their 1024-token window.
+#
+# Run it with the plugin home AHEAD of the installation, or the engine will not find the arch:
+#
+#   RADIANCE_HOME=$PWD/build/radiance_home:/opt/radiance/share/radiance \
+#     radiance --config configs/relic-tp2.yaml
+#
+# The .rad must have been converted with `--arch relic` (see README.md); a container stamped
+# "qwen3" would select the in-tree qwen3_embed plugin instead.
+
+server:
+  host: 0.0.0.0
+  port: 8000
+
+memory:
+  gpu-headroom-mib: 96
+
+models:
+  relic-y2k-20b:
+    model: /home/juup/models/rad/relic-y2k-20b-bf16.rad
+    tp: 2
+    max-model-len: 131072
+    max-num-seqs: 4
+    kv-cache-dtype: i8

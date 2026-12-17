@@ -1,0 +1,34 @@
+radiance-relic-plugin
+Copyright 2026 the radiance-relic-plugin contributors
+
+An out-of-tree architecture plugin for the Radiance engine (https://codeberg.org/StillDeadcode/radiance),
+serving GeneralReasoning/Relic-Y2K-20B-Chat.
+
+This repository is Apache License 2.0, like both of the works it sits between.
+
+Upstream works this repo derives from or depends on:
+
+- radiance, Copyright 2026 Deadcode and the radiance contributors, Apache License 2.0. This plugin is
+  compiled against radiance's installed abi/ and arch/ headers alone and links none of radiance's code;
+  it uses the same rad_add_plugin interface the in-tree architectures use. Its structure follows
+  arch/llama_fp8 (the AttnQ + MlpQ dense pairing) with the layer_types schedule and RAD_KV_WINDOW /
+  RAD_KV_FULL handling from arch/gptoss, and the two-RoPE-base pattern from arch/gemma3.
+
+- Relic-Y2K-20B-Chat, Copyright 2026 General Reasoning, Apache License 2.0. The model's reference
+  implementation modeling_relic.py carries its own notice --
+  "# Copyright 2026 General Reasoning. Licensed under the Apache License, Version 2.0." -- and that
+  notice must be preserved verbatim if the file is ever vendored into this repo (for example under
+  evidence/ for a numeric comparison). The chat template in chat-templates/relic-chaty2k.jinja is
+  copied unmodified from the checkpoint and is likewise General Reasoning's work.
+
+The one non-obvious thing this plugin exists to encode is stated by the model's own reference
+implementation:
+
+    Plain Qwen3 code would load these weights without error but give wrong outputs, because it
+    applies one RoPE base to every layer.
+
+Relic-Y2K-20B-Chat is Qwen3-shaped with a Gemma-style local/global attention schedule: its
+"sliding_attention" layers attend to the current token and the previous sliding_window - 1 tokens
+and rotate at rope_local_base_freq (1e4); its "full_attention" layers (every fifth) attend to the
+whole prefix and rotate at rope_theta (1e6). Hence the dual rotation base, read from the
+checkpoint's explicit layer_types array, is the plugin's entire reason for existing.

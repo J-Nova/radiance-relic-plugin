@@ -1,0 +1,163 @@
+{#-
+  Serving chat template for chat-y2k (Lightcone-2000): the "chaty2k" format its midtraining and RL train on.
+
+  Byte for byte enigma's training/src/enigma_training/chaty2k_render.py `render_chaty2k` (= chat-y2k
+  midtraining/mix/chatml.py `render_turns` + enigma server/chat_formats/chaty2k.py), plus the generation prompt:
+    - system: the system message, then Qwen3-Coder's XML tools section (server/qwen3coder_tools.py, itself
+      byte-identical to vLLM's examples/tool_chat_template_qwen3coder.jinja). No system text: the section alone.
+      Definitions are normalised: name, description (only when non-empty) and parameters; nothing else.
+      No JSON in them (enigma server/xml_values.py `xml_defs`): a dict value is one <key>..</key> per key
+      (<entry name="key"> when the key is not a tag name), a list one <item>..</item> per element, scalars str().
+    - assistant: "<think>\n{reasoning}\n</think>\n\n" only when there was reasoning, the stripped content, then each
+      call as <tool_call>\n<function=NAME>\n<parameter=K>\nVALUE\n</parameter>\n</function>\n</tool_call>, preceded
+      by "\n" when there is content or an earlier call. Values (xml_values `render_call`): scalars as str(),
+      dicts/lists as XML, never JSON: <object><key>..</key></object>, <list><item>..</item></list>, nested the same
+      way, scalar text inside them XML-escaped.
+    - tool results: each run of consecutive tool messages is ONE user turn of <tool_response>\n{r}\n</tool_response>
+      blocks joined by "\n".
+    - generation prompt: the bare "<|im_start|>assistant\n". The model opens its own <think> block (serve with a
+      reasoning parser that does not force reasoning, e.g. qwen3).
+  Every turn ends with "<|im_end|>\n".
+-#}
+{#- enigma xml_values._NAME.match: ^[A-Za-z_][\w.-]*$ ("$" also matches before one final newline). -#}
+{%- macro xml_tag_ok(k) -%}
+    {%- set s = k[:-1] if k.endswith('\n') else k -%}
+    {%- set t = namespace(ok=(s | length > 0) and s[0] in 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_') -%}
+    {%- for ch in s[1:] -%}
+        {%- if not (ch.isalnum() or ch in '_.-') -%}
+            {%- set t.ok = false -%}
+        {%- endif -%}
+    {%- endfor -%}
+    {{- 'y' if t.ok else '' -}}
+{%- endmacro -%}
+{#- xml.sax.saxutils.escape / quoteattr -#}
+{%- macro xml_escape(s) -%}
+    {{- s | replace('&', '&amp;') | replace('>', '&gt;') | replace('<', '&lt;') -}}
+{%- endmacro -%}
+{%- macro xml_quoteattr(s) -%}
+    {%- set d = xml_escape(s) | replace('\n', '&#10;') | replace('\r', '&#13;') | replace('\t', '&#9;') -%}
+    {%- if '"' in d and "'" in d -%}
+        {{- '"' ~ (d | replace('"', '&quot;')) ~ '"' -}}
+    {%- elif '"' in d -%}
+        {{- "'" ~ d ~ "'" -}}
+    {%- else -%}
+        {{- '"' ~ d ~ '"' -}}
+    {%- endif -%}
+{%- endmacro -%}
+{#- xml_values.enc: definitions (call false) or call arguments (call true: <object>/<list> wrappers, escaped text) -#}
+{%- macro xml_enc(v, call) -%}
+    {%- if v is mapping -%}
+        {{- '<object>' if call else '' -}}
+        {%- for k, x in v | items -%}
+            {%- if xml_tag_ok(k | string) -%}
+                {{- '<' ~ k ~ '>' ~ xml_enc(x, call) ~ '</' ~ k ~ '>' -}}
+            {%- else -%}
+                {{- '<entry name=' ~ xml_quoteattr(k | string) ~ '>' ~ xml_enc(x, call) ~ '</entry>' -}}
+            {%- endif -%}
+        {%- endfor -%}
+        {{- '</object>' if call else '' -}}
+    {%- elif v is sequence and v is not string -%}
+        {{- '<list>' if call else '' -}}
+        {%- for x in v -%}
+            {{- '<item>' ~ xml_enc(x, call) ~ '</item>' -}}
+        {%- endfor -%}
+        {{- '</list>' if call else '' -}}
+    {%- else -%}
+        {{- xml_escape(v | string) if call else (v | string) -}}
+    {%- endif -%}
+{%- endmacro -%}
+{%- macro render_extra_keys(json_dict, handled_keys) -%}
+    {%- if json_dict is mapping -%}
+        {%- for json_key in json_dict if json_key not in handled_keys -%}
+            {%- if json_dict[json_key] is mapping or (json_dict[json_key] is sequence and json_dict[json_key] is not string) -%}
+                {{- '\n<' ~ json_key ~ '>' ~ xml_enc(json_dict[json_key], false) ~ '</' ~ json_key ~ '>' -}}
+            {%- else -%}
+                {{- '\n<' ~ json_key ~ '>' ~ (json_dict[json_key] | string) ~ '</' ~ json_key ~ '>' -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+{%- endmacro -%}
+{%- set ns = namespace(system='', tools='', pending=[]) -%}
+{%- for m in messages if m.role == 'system' and m.content -%}
+    {%- set ns.system = ns.system ~ ('\n\n' if ns.system else '') ~ m.content -%}
+{%- endfor -%}
+{%- if tools is defined and tools is iterable and tools | length > 0 -%}
+    {%- set ns.tools = '\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>' -%}
+    {%- for tool in tools -%}
+        {%- set fn = tool.function if tool.function is defined else tool -%}
+        {%- set ns.tools = ns.tools ~ '\n<function>\n<name>' ~ (fn.name | string) ~ '</name>' -%}
+        {%- if fn.description is defined and fn.description is string and fn.description | trim -%}
+            {%- set ns.tools = ns.tools ~ '\n<description>' ~ (fn.description | trim) ~ '</description>' -%}
+        {%- endif -%}
+        {%- set ns.tools = ns.tools ~ '\n<parameters>' -%}
+        {%- set params = fn.parameters if fn.parameters is defined and fn.parameters is mapping else none -%}
+        {%- if params is mapping and params.properties is defined and params.properties is mapping -%}
+            {%- for pname, pf in params.properties | items -%}
+                {%- set ns.tools = ns.tools ~ '\n<parameter>\n<name>' ~ (pname | string) ~ '</name>' -%}
+                {%- if pf is mapping and pf.type is defined -%}
+                    {%- set ns.tools = ns.tools ~ '\n<type>' ~ xml_enc(pf.type, false) ~ '</type>' -%}
+                {%- endif -%}
+                {%- if pf is mapping and pf.description is defined -%}
+                    {%- set ns.tools = ns.tools ~ '\n<description>' ~ (pf.description | string | trim) ~ '</description>' -%}
+                {%- endif -%}
+                {%- set ns.tools = ns.tools ~ render_extra_keys(pf, ['name', 'type', 'description']) ~ '\n</parameter>' -%}
+            {%- endfor -%}
+        {%- endif -%}
+        {%- set ns.tools = ns.tools ~ render_extra_keys(params, ['type', 'properties']) ~ '\n</parameters>\n</function>' -%}
+    {%- endfor -%}
+    {%- set ns.tools = ns.tools ~ '\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>' -%}
+{%- endif -%}
+{%- set system = (ns.system ~ ns.tools) if ns.system | trim else (ns.tools | trim('\n') if ns.tools else ns.system) -%}
+{%- if system | trim -%}
+    {{- '<|im_start|>system\n' ~ system ~ '<|im_end|>\n' -}}
+{%- endif -%}
+{%- for m in messages -%}
+    {%- if m.role == 'tool' -%}
+        {%- set ns.pending = ns.pending + [m.content or ''] -%}
+    {%- elif m.role != 'system' -%}
+        {%- if ns.pending -%}
+            {{- '<|im_start|>user\n' -}}
+            {%- for r in ns.pending -%}
+                {{- ('\n' if not loop.first else '') ~ '<tool_response>\n' ~ r ~ '\n</tool_response>' -}}
+            {%- endfor -%}
+            {{- '<|im_end|>\n' -}}
+            {%- set ns.pending = [] -%}
+        {%- endif -%}
+        {%- if m.role == 'assistant' -%}
+            {{- '<|im_start|>assistant\n' -}}
+            {%- set reasoning = (m.reasoning_content or '') | trim -%}
+            {%- if reasoning -%}
+                {{- '<think>\n' ~ reasoning ~ '\n</think>\n\n' -}}
+            {%- endif -%}
+            {%- set content = (m.content or '') | trim -%}
+            {{- content -}}
+            {%- for tc in (m.tool_calls or []) -%}
+                {%- set f = tc.function if tc.function is defined else tc -%}
+                {{- ('\n' if content or not loop.first else '') ~ '<tool_call>\n<function=' ~ f.name ~ '>\n' -}}
+                {%- for k, v in f.arguments | items -%}
+                    {{- '<parameter=' ~ k ~ '>\n' -}}
+                    {%- if v is mapping or (v is sequence and v is not string) -%}
+                        {{- xml_enc(v, true) -}}
+                    {%- else -%}
+                        {{- v | string -}}
+                    {%- endif -%}
+                    {{- '\n</parameter>\n' -}}
+                {%- endfor -%}
+                {{- '</function>\n</tool_call>' -}}
+            {%- endfor -%}
+            {{- '<|im_end|>\n' -}}
+        {%- else -%}
+            {{- '<|im_start|>' ~ m.role ~ '\n' ~ (m.content or '') ~ '<|im_end|>\n' -}}
+        {%- endif -%}
+    {%- endif -%}
+{%- endfor -%}
+{%- if ns.pending -%}
+    {{- '<|im_start|>user\n' -}}
+    {%- for r in ns.pending -%}
+        {{- ('\n' if not loop.first else '') ~ '<tool_response>\n' ~ r ~ '\n</tool_response>' -}}
+    {%- endfor -%}
+    {{- '<|im_end|>\n' -}}
+{%- endif -%}
+{%- if add_generation_prompt -%}
+    {{- '<|im_start|>assistant\n' -}}
+{%- endif -%}
